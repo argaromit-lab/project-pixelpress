@@ -2,6 +2,7 @@ import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateSync, deflateSync, deflateRawSync } from 'node:zlib';
+import { optimalDeflate } from './deflate.ts';
 
 // All tables are derived at startup. No image-dependent answers are stored.
 const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -121,7 +122,7 @@ export function filterData(samples, width, height, bpp, choice) {
         const v = (samples[base + x] - predict) & 255;
         row[x] = v;
         if (choice === 'sum') sum += v < 128 ? v : 256 - v;
-        else if ((choice === 'pairs' || choice === 'brute') && x) {
+        else if ((choice === 'pairs' || choice === 'brute' || choice === 'full') && x) {
           const pair = (row[x - 1] << 8) | v;
           if (seen[pair] !== mark) { seen[pair] = mark; sum++; }
         }
@@ -129,7 +130,7 @@ export function filterData(samples, width, height, bpp, choice) {
       pairCosts[t] = sum;
       if (adaptive && sum < cost) { cost = sum; winner = t; }
     }
-    if (choice === 'brute') {
+    if (choice === 'brute' || choice === 'full') {
       cost = Infinity;
       let first = 0, second = 1;
       if (pairCosts[second] < pairCosts[first]) [first, second] = [second, first];
@@ -138,9 +139,9 @@ export function filterData(samples, width, height, bpp, choice) {
         else if (pairCosts[t] < pairCosts[second]) second = t;
       }
       const at = y * rowSize;
-      for (const t of [first, second]) {
+      for (const t of choice === 'full' ? [0, 1, 2, 3, 4] : [first, second]) {
         const tagged = Buffer.allocUnsafe(rowSize); tagged[0] = t; tagged.set(rows[t], 1);
-        const size = deflateRawSync(tagged, { level: 4, memLevel: 8, dictionary: out.subarray(Math.max(0, at - 32768), at) }).length;
+        const size = deflateRawSync(tagged, { level: 4, memLevel: 9, dictionary: out.subarray(Math.max(0, at - 32768), at) }).length;
         if (size < cost) { cost = size; winner = t; }
       }
     }
@@ -245,19 +246,32 @@ export function pngFromStream(image, form, compressed) {
   return Buffer.concat(parts);
 }
 
-export function encodePng(image, stage = 'h3', report = null) {
+export function encodePng(image, stage = 'u3', report = null) {
   const anchor = { ct: 6, bpp: 4, samples: image.rgba, plte: null, trns: null, label: 'rgba' };
   const raw = filterData(image.rgba, image.width, image.height, 4, 4);
   let best = pngFromStream(image, anchor, deflateSync(raw, { level: 9 }));
   let selected = 'rgba/4';
+  let bestData = raw, bestForm = anchor;
+  const shortlist = [{ data: raw, form: anchor, bytes: best.length, label: selected }];
   if (stage !== 'h0') {
     for (const form of forms(image, stage === 'h2' || stage === 'h3')) {
-      const choices = stage === 'h3' ? [0, 1, 2, 4, 'sum', 'pairs', 'brute'] : [0, 1, 2, 4, 'sum', 'pairs'];
+      const choices = stage === 'u3' ? [0, 1, 2, 3, 4, 'sum', 'pairs', 'brute'] : stage === 'h3' || stage.startsWith('u') ? [0, 1, 2, 4, 'sum', 'pairs', 'brute'] : [0, 1, 2, 4, 'sum', 'pairs'];
       for (const choice of choices) {
         const data = filterData(form.samples, image.width, image.height, form.bpp, choice);
         const candidate = pngFromStream(image, form, deflateSync(data, { level: 9 }));
-        if (candidate.length < best.length) { best = candidate; selected = form.label + '/' + choice; }
+        if (candidate.length < best.length) { best = candidate; selected = form.label + '/' + choice; bestData = data; bestForm = form; }
+        if (stage === 'u3') {
+          shortlist.push({ data, form, bytes: candidate.length, label: form.label + '/' + choice });
+          shortlist.sort((a, b) => a.bytes - b.bytes);
+          if (shortlist.length > 2) shortlist.pop();
+        }
       }
+    }
+  }
+  if (stage.startsWith('u')) {
+    for (const trial of stage === 'u3' ? shortlist : [{ data: bestData, form: bestForm, label: selected }]) {
+      const candidate = pngFromStream(image, trial.form, optimalDeflate(trial.data));
+      if (candidate.length < best.length) { best = candidate; selected = trial.label + '/optimal'; }
     }
   }
   if (report) report({ bytes: best.length, selected });
