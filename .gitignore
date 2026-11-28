@@ -1,0 +1,5 @@
+.env
+.env.*
+.makefun-kit/
+node_modules/
+*.log
