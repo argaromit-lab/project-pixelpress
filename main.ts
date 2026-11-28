@@ -272,7 +272,7 @@ export function encodePng(image, stage = 'u3', report = null) {
   }
   if (stage.startsWith('u')) {
     for (const trial of stage === 'u3' ? shortlist : [{ data: bestData, form: bestForm, label: selected }]) {
-      const candidate = pngFromStream(image, trial.form, optimalDeflate(trial.data, 2, 65536, trial.stream));
+      const candidate = pngFromStream(image, trial.form, optimalDeflate(trial.data, 1, 65536, trial.stream));
       if (candidate.length < best.length) { best = candidate; selected = trial.label + '/optimal'; }
     }
   }
