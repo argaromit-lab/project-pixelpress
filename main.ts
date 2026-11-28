@@ -2,7 +2,6 @@ import { readFileSync, writeFileSync, mkdirSync, readdirSync } from 'node:fs';
 import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateSync, deflateSync, deflateRawSync } from 'node:zlib';
-import { optimalZlib } from './deflate.mjs';
 
 // All tables are derived at startup. No image-dependent answers are stored.
 const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -200,34 +199,19 @@ export function pngFromStream(image, form, compressed) {
   return Buffer.concat(parts);
 }
 
-export function encodePng(image, stage = 'h3', report = null) {
+export function encodePng(image, stage = 'h1', report = null) {
   const anchor = { ct: 6, bpp: 4, samples: image.rgba, plte: null, trns: null, label: 'rgba' };
   const raw = filterData(image.rgba, image.width, image.height, 4, 4);
   let best = pngFromStream(image, anchor, deflateSync(raw, { level: 9 }));
   let selected = 'rgba/4';
-  let bestForm = anchor, bestRaw = raw;
   if (stage !== 'h0') {
     for (const form of forms(image)) {
       const choices = stage === 'h3' ? [0, 1, 2, 4, 'sum', 'pairs', 'brute'] : [0, 1, 2, 4, 'sum', 'pairs'];
       for (const choice of choices) {
         const data = filterData(form.samples, image.width, image.height, form.bpp, choice);
         const candidate = pngFromStream(image, form, deflateSync(data, { level: 9 }));
-        if (candidate.length < best.length) { best = candidate; selected = form.label + '/' + choice; bestForm = form; bestRaw = data; }
+        if (candidate.length < best.length) { best = candidate; selected = form.label + '/' + choice; }
       }
-    }
-  }
-  if (stage === 'h2' || stage === 'h3') {
-    try {
-      const stream = optimalZlib(bestRaw, { iterations: stage === 'h3' ? 2 : 1 });
-      // Independently verify the experimental bitstream before using it. A
-      // malformed stream or a bad match retains the exact native-zlib result.
-      const restored = inflateSync(stream, { maxOutputLength: bestRaw.length });
-      if (restored.equals(bestRaw)) {
-        const improved = pngFromStream(image, bestForm, stream);
-        if (improved.length < best.length) { best = improved; selected += '/cost-parse'; }
-      }
-    } catch {
-      // The native PNG is already complete; fixed fallback is deterministic.
     }
   }
   if (report) report({ bytes: best.length, selected });
