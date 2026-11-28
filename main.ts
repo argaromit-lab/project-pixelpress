@@ -105,6 +105,7 @@ export function filterData(samples, width, height, bpp, choice) {
   const adaptive = typeof choice !== 'number';
   const rows = Array.from({ length: 5 }, () => Buffer.alloc(stride));
   const seen = new Uint32Array(65536);
+  const pairCosts = new Uint32Array(5);
   let stamp = 0;
   for (let y = 0; y < height; y++) {
     const base = y * stride;
@@ -121,17 +122,28 @@ export function filterData(samples, width, height, bpp, choice) {
         const v = (samples[base + x] - predict) & 255;
         row[x] = v;
         if (choice === 'sum') sum += v < 128 ? v : 256 - v;
-        else if (choice === 'pairs' && x) {
+        else if ((choice === 'pairs' || choice === 'brute') && x) {
           const pair = (row[x - 1] << 8) | v;
           if (seen[pair] !== mark) { seen[pair] = mark; sum++; }
         }
       }
-      if (choice === 'brute') {
-        const tagged = Buffer.allocUnsafe(rowSize); tagged[0] = t; tagged.set(row, 1);
-        const at = y * rowSize;
-        sum = deflateRawSync(tagged, { level: 4, memLevel: 8, dictionary: out.subarray(Math.max(0, at - 32768), at) }).length;
-      }
+      pairCosts[t] = sum;
       if (adaptive && sum < cost) { cost = sum; winner = t; }
+    }
+    if (choice === 'brute') {
+      cost = Infinity;
+      let first = 0, second = 1;
+      if (pairCosts[second] < pairCosts[first]) [first, second] = [second, first];
+      for (let t = 2; t < 5; t++) {
+        if (pairCosts[t] < pairCosts[first]) { second = first; first = t; }
+        else if (pairCosts[t] < pairCosts[second]) second = t;
+      }
+      const at = y * rowSize;
+      for (const t of [first, second]) {
+        const tagged = Buffer.allocUnsafe(rowSize); tagged[0] = t; tagged.set(rows[t], 1);
+        const size = deflateRawSync(tagged, { level: 4, memLevel: 8, dictionary: out.subarray(Math.max(0, at - 32768), at) }).length;
+        if (size < cost) { cost = size; winner = t; }
+      }
     }
     out[y * rowSize] = winner;
     out.set(rows[winner], y * rowSize + 1);
@@ -139,76 +151,7 @@ export function filterData(samples, width, height, bpp, choice) {
   return out;
 }
 
-function duplicatePalette(image, colours) {
-  const entries = [...colours].sort((a, b) => b[1] - a[1] || a[0] - b[0]).map(e => e[0]);
-  const lookup = new Map(entries.map((v, i) => [v, i]));
-  const pixels = Buffer.alloc(image.width * image.height), n = entries.length;
-  for (let i = 0; i < pixels.length; i++) pixels[i] = lookup.get(image.rgba.readUInt32LE(i * 4));
-  const adjacency = new Uint32Array(n * n);
-  for (let y = 0; y < image.height; y++) {
-    for (let x = 1; x < image.width; x++) {
-      const a = pixels[y * image.width + x - 1], b = pixels[y * image.width + x];
-      if (a !== b) { adjacency[a * n + b]++; adjacency[b * n + a]++; }
-    }
-  }
-  const edges = [];
-  for (let a = 0; a < n; a++) for (let b = a + 1; b < n; b++) if (adjacency[a * n + b]) edges.push({ a, b, weight: adjacency[a * n + b] });
-  edges.sort((a, b) => b.weight - a.weight || a.a - b.a || a.b - b.b);
-  // PNG explicitly permits duplicate palette colours. Give common colour
-  // transitions adjacent indices so the Sub residual is always +1 or -1.
-  const slots = Array.from({ length: n }, (_, i) => i), copies = Array.from({ length: n }, (_, i) => [i]);
-  for (const e of edges) {
-    if (slots.length + 2 > 256) break;
-    if (copies[e.a].length >= 12 || copies[e.b].length >= 12) continue;
-    copies[e.a].push(slots.length); slots.push(e.a);
-    copies[e.b].push(slots.length); slots.push(e.b);
-  }
-  const deltaCost = Float64Array.from({ length: 256 }, (_, i) => {
-    const v = Math.min(i, 256 - i);
-    return !v ? 0 : v === 1 ? 1 : 7 + Math.log2(v);
-  });
-  const samples = Buffer.alloc(pixels.length);
-  for (let y = 0; y < image.height; y++) {
-    const starts = [], ends = [], runColours = [];
-    const base = y * image.width;
-    for (let x = 0; x < image.width;) {
-      const start = x, c = pixels[base + x++];
-      while (x < image.width && pixels[base + x] === c) x++;
-      starts.push(start); ends.push(x); runColours.push(c);
-    }
-    const back = [], costs = [];
-    for (let r = 0; r < runColours.length; r++) {
-      const current = copies[runColours[r]], previous = r ? copies[runColours[r - 1]] : [0];
-      const nextCost = new Float64Array(current.length), links = new Uint8Array(current.length);
-      for (let j = 0; j < current.length; j++) {
-        let min = Infinity, selected = 0;
-        for (let k = 0; k < previous.length; k++) {
-          const value = (r ? costs[r - 1][k] : 0) + deltaCost[(current[j] - previous[k]) & 255];
-          if (value < min) { min = value; selected = k; }
-        }
-        nextCost[j] = min; links[j] = selected;
-      }
-      costs.push(nextCost); back.push(links);
-    }
-    const last = costs[costs.length - 1];
-    let state = 0;
-    for (let i = 1; i < last.length; i++) if (last[i] < last[state]) state = i;
-    for (let r = runColours.length - 1; r >= 0; r--) {
-      samples.fill(copies[runColours[r]][state], base + starts[r], base + ends[r]);
-      state = back[r][state];
-    }
-  }
-  const plte = Buffer.alloc(slots.length * 3);
-  const alpha = Buffer.alloc(slots.length, 255);
-  let lastAlpha = 0;
-  slots.forEach((c, i) => {
-    const word = entries[c]; plte[i * 3] = word & 255; plte[i * 3 + 1] = (word >>> 8) & 255; plte[i * 3 + 2] = (word >>> 16) & 255;
-    alpha[i] = word >>> 24; if (alpha[i] !== 255) lastAlpha = i + 1;
-  });
-  return { ct: 3, bpp: 1, samples, plte, trns: lastAlpha ? alpha.subarray(0, lastAlpha) : null, label: 'palette-adjacency' };
-}
-
-function forms(image, hybrid = false) {
+function forms(image) {
   const { rgba } = image;
   let opaque = true, grey = true, colours = new Map();
   for (let i = 0; i < rgba.length; i += 4) {
@@ -222,7 +165,6 @@ function forms(image, hybrid = false) {
   }
   const result = [];
   if (colours) {
-    if (hybrid && colours.size <= 128) result.push(duplicatePalette(image, colours));
     for (const order of ['count', 'luma']) {
       const entries = [...colours].map(([word, count]) => ({ word, count, r: word & 255, g: (word >>> 8) & 255, b: (word >>> 16) & 255, a: word >>> 24 }));
       entries.sort((u, v) => (u.a !== 255) !== (v.a !== 255) ? (u.a === 255 ? 1 : -1) : u.a !== v.a ? u.a - v.a : order === 'count' ? v.count - u.count || u.word - v.word : (299 * u.r + 587 * u.g + 114 * u.b) - (299 * v.r + 587 * v.g + 114 * v.b) || u.word - v.word);
@@ -265,7 +207,7 @@ export function encodePng(image, stage = 'h3', report = null) {
   let selected = 'rgba/4';
   let bestForm = anchor, bestRaw = raw;
   if (stage !== 'h0') {
-    for (const form of forms(image, stage === 'h3')) {
+    for (const form of forms(image)) {
       const choices = stage === 'h3' ? [0, 1, 2, 4, 'sum', 'pairs', 'brute'] : [0, 1, 2, 4, 'sum', 'pairs'];
       for (const choice of choices) {
         const data = filterData(form.samples, image.width, image.height, form.bpp, choice);
