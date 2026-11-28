@@ -249,19 +249,21 @@ export function pngFromStream(image, form, compressed) {
 export function encodePng(image, stage = 'u3', report = null) {
   const anchor = { ct: 6, bpp: 4, samples: image.rgba, plte: null, trns: null, label: 'rgba' };
   const raw = filterData(image.rgba, image.width, image.height, 4, 4);
-  let best = pngFromStream(image, anchor, deflateSync(raw, { level: 9 }));
+  const initialStream = deflateSync(raw, { level: 9 });
+  let best = pngFromStream(image, anchor, initialStream);
   let selected = 'rgba/4';
   let bestData = raw, bestForm = anchor;
-  const shortlist = [{ data: raw, form: anchor, bytes: best.length, label: selected }];
+  const shortlist = [{ data: raw, form: anchor, bytes: best.length, label: selected, stream: initialStream }];
   if (stage !== 'h0') {
     for (const form of forms(image, stage === 'h2' || stage === 'h3')) {
       const choices = stage === 'u3' ? [0, 1, 2, 3, 4, 'sum', 'pairs', 'brute'] : stage === 'h3' || stage.startsWith('u') ? [0, 1, 2, 4, 'sum', 'pairs', 'brute'] : [0, 1, 2, 4, 'sum', 'pairs'];
       for (const choice of choices) {
         const data = filterData(form.samples, image.width, image.height, form.bpp, choice);
-        const candidate = pngFromStream(image, form, deflateSync(data, { level: 9 }));
+        const stream = deflateSync(data, { level: 9 });
+        const candidate = pngFromStream(image, form, stream);
         if (candidate.length < best.length) { best = candidate; selected = form.label + '/' + choice; bestData = data; bestForm = form; }
         if (stage === 'u3') {
-          shortlist.push({ data, form, bytes: candidate.length, label: form.label + '/' + choice });
+          shortlist.push({ data, form, bytes: candidate.length, label: form.label + '/' + choice, stream });
           shortlist.sort((a, b) => a.bytes - b.bytes);
           if (shortlist.length > 2) shortlist.pop();
         }
@@ -270,7 +272,7 @@ export function encodePng(image, stage = 'u3', report = null) {
   }
   if (stage.startsWith('u')) {
     for (const trial of stage === 'u3' ? shortlist : [{ data: bestData, form: bestForm, label: selected }]) {
-      const candidate = pngFromStream(image, trial.form, optimalDeflate(trial.data));
+      const candidate = pngFromStream(image, trial.form, optimalDeflate(trial.data, 2, 65536, trial.stream));
       if (candidate.length < best.length) { best = candidate; selected = trial.label + '/optimal'; }
     }
   }

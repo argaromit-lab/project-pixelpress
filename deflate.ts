@@ -1,3 +1,5 @@
+import { deflateSync } from 'node:zlib';
+
 // Original bounded optimal parser and RFC 1951 writer. Tables are generated,
 // and matches always refer to the preceding 32 KiB of this input stream.
 const lengthBase = [3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258];
@@ -183,6 +185,75 @@ function matches(data) {
   return { lengths, distances, nearLengths, nearDistances };
 }
 
+// Read the match decisions of the native screening stream. This is only a
+// parsing hint: our own writer still emits and checks a complete independent
+// stream, and the original PNG remains a candidate throughout.
+function nativeMatches(stream, size) {
+  let bit = 16, position = 0;
+  const lengths = new Uint16Array(size), distances = new Uint16Array(size);
+  function read(count) {
+    const at = bit >>> 3, shift = bit & 7;
+    const word = stream[at] | (stream[at + 1] << 8) | (stream[at + 2] << 16);
+    bit += count; return (word >>> shift) & ((1 << count) - 1);
+  }
+  function table(lengths) {
+    let maximum = 1;
+    for (const len of lengths) if (len > maximum) maximum = len;
+    const result = new Uint16Array(1 << maximum), encoded = codes(lengths);
+    for (let symbol = 0; symbol < lengths.length; symbol++) {
+      const len = lengths[symbol];
+      if (!len) continue;
+      for (let at = encoded[symbol]; at < result.length; at += 1 << len) result[at] = (symbol << 5) | len;
+    }
+    return { entries: result, bits: maximum };
+  }
+  function symbol(tree) {
+    const before = bit, value = tree.entries[read(tree.bits)];
+    if (!(value & 31)) throw Error('Invalid native Huffman code');
+    bit = before + (value & 31); return value >>> 5;
+  }
+  let last = false;
+  while (!last) {
+    last = !!read(1); const type = read(2);
+    if (type === 0) {
+      bit = (bit + 7) & ~7;
+      const count = read(16); read(16); bit += count * 8; position += count;
+      continue;
+    }
+    let literal, distance;
+    if (type === 1) {
+      literal = table(Uint8Array.from({ length: 288 }, (_, s) => s < 144 ? 8 : s < 256 ? 9 : s < 280 ? 7 : 8));
+      distance = table(new Uint8Array(32).fill(5));
+    } else if (type === 2) {
+      const nl = read(5) + 257, nd = read(5) + 1, nc = read(4) + 4;
+      const order = [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15], cl = new Uint8Array(19);
+      for (let i = 0; i < nc; i++) cl[order[i]] = read(3);
+      const codeTree = table(cl), all = [];
+      while (all.length < nl + nd) {
+        const value = symbol(codeTree);
+        if (value < 16) all.push(value);
+        else {
+          const count = value === 16 ? read(2) + 3 : value === 17 ? read(3) + 3 : read(7) + 11;
+          const previous = value === 16 ? all[all.length - 1] : 0;
+          for (let i = 0; i < count; i++) all.push(previous);
+        }
+      }
+      literal = table(Uint8Array.from(all.slice(0, nl))); distance = table(Uint8Array.from(all.slice(nl)));
+    } else throw Error('Invalid native DEFLATE block');
+    for (;;) {
+      const value = symbol(literal);
+      if (value < 256) { position++; continue; }
+      if (value === 256) break;
+      const code = value - 257, len = lengthBase[code] + read(lengthExtra[code]), dc = symbol(distance);
+      const dist = distanceBase[dc] + read(distanceExtra[dc]);
+      for (let i = 0; i < len; i++) { lengths[position + i] = len - i; distances[position + i] = dist; }
+      position += len;
+    }
+  }
+  if (position !== size) throw Error('Wrong native DEFLATE size');
+  return { lengths, distances };
+}
+
 function greedy(data, found, begin, end) {
   const tokens = [];
   for (let i = begin; i < end;) {
@@ -215,10 +286,12 @@ function parse(data, found, begin, end, stats) {
   for (let i = n - 1; i >= 0; i--) {
     const at = begin + i;
     let best = cost[i + 1] + literals[data[at]], size = 1, distance = 0;
-    for (let variant = 0; variant < 2; variant++) {
-      const dist = variant ? found.nearDistances[at] : found.distances[at];
-      const max = Math.min(variant ? found.nearLengths[at] : found.lengths[at], n - i);
-      if (max < 3 || variant && dist === found.distances[at]) continue;
+    for (let variant = 0; variant < (found.native ? 3 : 2); variant++) {
+      const dist = variant === 2 ? found.native.distances[at] : variant ? found.nearDistances[at] : found.distances[at];
+      const max = Math.min(variant === 2 ? found.native.lengths[at] : variant ? found.nearLengths[at] : found.lengths[at], n - i);
+      if (max < 3 || variant === 1 && dist === found.distances[at]) continue;
+      if (variant === 2 && dist === found.distances[at] && max <= found.lengths[at]) continue;
+      if (variant === 2 && dist === found.nearDistances[at] && max <= found.nearLengths[at]) continue;
       const price = distancePrices[distanceCode[dist]];
       for (let c = 0; c < 29 && lengthBase[c] <= max; c++) {
         const base = lengthBase[c], top = c === 28 ? 258 : lengthBase[c + 1] - 1, left = i + base;
@@ -260,11 +333,17 @@ function writeBlock(writer, tokens, last) {
   writer.put(lc[256], literal[256]);
 }
 
-export function optimalDeflate(data, iterations = 2, blockSize = 65536) {
+export function optimalDeflate(data, iterations = 2, blockSize = 65536, nativeStream = deflateSync(data, { level: 9 })) {
   const found = matches(data), writer = new Bits();
+  if (nativeStream) found.native = nativeMatches(nativeStream, data.length);
   for (let start = 0; start < data.length || start === 0; start += blockSize) {
     const end = Math.min(data.length, start + blockSize);
     let tokens = greedy(data, found, start, end);
+    if (found.native) {
+      const hinted = greedy(data, found.native, start, end), original = new Bits(), alternate = new Bits();
+      writeBlock(original, tokens, true); writeBlock(alternate, hinted, true);
+      if (alternate.bytes.length * 8 + alternate.used < original.bytes.length * 8 + original.used) tokens = hinted;
+    }
     let winner = tokens, smallest = Infinity;
     for (let pass = 0; pass <= iterations; pass++) {
       const trial = new Bits(); writeBlock(trial, tokens, true);
