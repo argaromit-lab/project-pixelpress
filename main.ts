@@ -150,7 +150,7 @@ export function filterData(samples, width, height, bpp, choice) {
   return out;
 }
 
-function forms(image) {
+function forms(image, edgePalette = false) {
   const { rgba } = image;
   let opaque = true, grey = true, colours = new Map();
   for (let i = 0; i < rgba.length; i += 4) {
@@ -164,15 +164,61 @@ function forms(image) {
   }
   const result = [];
   if (colours) {
-    for (const order of ['count', 'luma']) {
-      const entries = [...colours].map(([word, count]) => ({ word, count, r: word & 255, g: (word >>> 8) & 255, b: (word >>> 16) & 255, a: word >>> 24 }));
-      entries.sort((u, v) => (u.a !== 255) !== (v.a !== 255) ? (u.a === 255 ? 1 : -1) : u.a !== v.a ? u.a - v.a : order === 'count' ? v.count - u.count || u.word - v.word : (299 * u.r + 587 * u.g + 114 * u.b) - (299 * v.r + 587 * v.g + 114 * v.b) || u.word - v.word);
+    const byCount = [...colours].map(([word, count]) => ({ word, count, r: word & 255, g: (word >>> 8) & 255, b: (word >>> 16) & 255, a: word >>> 24 }));
+    const orderAlpha = (u, v) => (u.a !== 255) !== (v.a !== 255) ? (u.a === 255 ? 1 : -1) : u.a !== v.a ? u.a - v.a : 0;
+    byCount.sort((u, v) => orderAlpha(u, v) || v.count - u.count || u.word - v.word);
+    const byLuma = [...byCount].sort((u, v) => orderAlpha(u, v) || (299 * u.r + 587 * u.g + 114 * u.b) - (299 * v.r + 587 * v.g + 114 * v.b) || u.word - v.word);
+    const palettes = [{ entries: byCount, label: 'palette-count' }, { entries: byLuma, label: 'palette-luma' }];
+
+    if (edgePalette && colours.size <= 256) {
+      const n = byCount.length, positions = new Map(byCount.map((entry, i) => [entry.word, i]));
+      const weights = new Uint32Array(n * n), degree = new Uint32Array(n);
+      for (let y = 0; y < image.height; y++) {
+        let left = -1;
+        for (let x = 0; x < image.width; x++) {
+          const pixel = y * image.width + x, current = positions.get(rgba.readUInt32LE(pixel * 4));
+          if (left !== -1 && current !== left) { weights[left * n + current]++; weights[current * n + left]++; }
+          if (y) {
+            const above = positions.get(rgba.readUInt32LE((pixel - image.width) * 4));
+            if (current !== above) { weights[above * n + current]++; weights[current * n + above]++; }
+          }
+          left = current;
+        }
+      }
+      for (let a = 0; a < n; a++) for (let b = 0; b < n; b++) degree[a] += weights[a * n + b];
+
+      const greedyOrder = (byDegree) => {
+        const used = new Uint8Array(n), order = [];
+        let current = 0;
+        if (byDegree) for (let i = 1; i < n; i++) if (degree[i] > degree[current] || degree[i] === degree[current] && byCount[i].count > byCount[current].count) current = i;
+        for (let step = 0; step < n; step++) {
+          if (current < 0 || used[current]) {
+            current = -1;
+            for (let i = 0; i < n; i++) if (!used[i] && (current === -1 || byCount[i].count > byCount[current].count || byCount[i].count === byCount[current].count && byCount[i].word < byCount[current].word)) current = i;
+          }
+          used[current] = 1;
+          order.push(byCount[current]);
+          let next = -1, bestWeight = 0;
+          for (let i = 0; i < n; i++) {
+            if (used[i]) continue;
+            const w = weights[current * n + i];
+            if (w > bestWeight || w === bestWeight && w > 0 && (next === -1 || byCount[i].count > byCount[next].count || byCount[i].count === byCount[next].count && byCount[i].word < byCount[next].word)) { next = i; bestWeight = w; }
+          }
+          current = next;
+        }
+        return order;
+      };
+      palettes.push({ entries: greedyOrder(false), label: 'palette-edge-count' });
+      palettes.push({ entries: greedyOrder(true), label: 'palette-edge-degree' });
+    }
+
+    for (const { entries, label } of palettes) {
       const indices = new Map(entries.map((e, i) => [e.word, i]));
       const samples = Buffer.alloc(rgba.length / 4), plte = Buffer.alloc(entries.length * 3);
       let lastAlpha = 0;
       entries.forEach((e, i) => { plte[i * 3] = e.r; plte[i * 3 + 1] = e.g; plte[i * 3 + 2] = e.b; if (e.a !== 255) lastAlpha = i + 1; });
       for (let i = 0; i < samples.length; i++) samples[i] = indices.get(rgba.readUInt32LE(i * 4));
-      result.push({ ct: 3, bpp: 1, samples, plte, trns: lastAlpha ? Buffer.from(entries.slice(0, lastAlpha).map(e => e.a)) : null, label: 'palette-' + order });
+      result.push({ ct: 3, bpp: 1, samples, plte, trns: lastAlpha ? Buffer.from(entries.slice(0, lastAlpha).map(e => e.a)) : null, label });
     }
   }
   if (!colours || grey) {
@@ -199,13 +245,13 @@ export function pngFromStream(image, form, compressed) {
   return Buffer.concat(parts);
 }
 
-export function encodePng(image, stage = 'h1', report = null) {
+export function encodePng(image, stage = 'h3', report = null) {
   const anchor = { ct: 6, bpp: 4, samples: image.rgba, plte: null, trns: null, label: 'rgba' };
   const raw = filterData(image.rgba, image.width, image.height, 4, 4);
   let best = pngFromStream(image, anchor, deflateSync(raw, { level: 9 }));
   let selected = 'rgba/4';
   if (stage !== 'h0') {
-    for (const form of forms(image)) {
+    for (const form of forms(image, stage === 'h2' || stage === 'h3')) {
       const choices = stage === 'h3' ? [0, 1, 2, 4, 'sum', 'pairs', 'brute'] : [0, 1, 2, 4, 'sum', 'pairs'];
       for (const choice of choices) {
         const data = filterData(form.samples, image.width, image.height, form.bpp, choice);

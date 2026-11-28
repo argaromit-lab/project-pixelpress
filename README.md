@@ -18,6 +18,6 @@ The encoder evaluates reversible colour representations and PNG filters, then re
 
 All choices follow fixed work limits and deterministic tie breaking. Only Node's built-in modules are required; no network, environment-dependent tuning, generated binaries or external code is used.
 
-Local practice score: **700,161 / 1,000,000**, compared with **420,399** for the kit's official fixed-paeth baseline on the same eight images. All eight answers were exact. This is a local practice measurement, not a final-draw result or reward claim. Detailed checks and benchmark artifacts are kept in the ignored `.makefun-kit/` directory.
+Local practice score: **702,680 / 1,000,000**, compared with **420,399** for the kit's official fixed-paeth baseline on the same eight images. All eight answers were exact and deterministic. This is a local practice measurement, not a final-draw result or reward claim. Detailed checks and benchmark artifacts are kept in the ignored `.makefun-kit/` directory.
 
 License: MIT.
