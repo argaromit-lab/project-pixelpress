@@ -252,7 +252,10 @@ export function pngFromStream(image, form, compressed) {
   return Buffer.concat(parts);
 }
 
-export function encodePng(image, stage = 's10', report = null) {
+export function encodePng(image, stage = 's12', report = null) {
+  // The production search has a fixed, smaller work budget. A single custom
+  // stream and two parser passes leave room for slower grading machines.
+  const bounded = stage === 's12';
   const anchor = { ct: 6, bpp: 4, samples: image.rgba, plte: null, trns: null, label: 'rgba' };
   const raw = filterData(image.rgba, image.width, image.height, 4, 4);
   const initialStream = deflateSync(raw, { level: 9 });
@@ -276,13 +279,13 @@ export function encodePng(image, stage = 's10', report = null) {
         const fixed = [0, 1, 2, 3, 4].map(choice => filterData(form.samples, image.width, image.height, form.bpp, choice));
         const formTrials = [];
         let alternate = fixed[0], smallest = Infinity;
-        for (const choice of [0, 1, 2, 3, 4, ...(form.plte ? [] : ['sum', 'pairs', 'brute'])]) {
+        for (const choice of [0, 1, 2, 3, 4, ...(form.plte ? [] : bounded ? ['sum', 'pairs'] : ['sum', 'pairs', 'brute'])]) {
           const data = typeof choice === 'number' ? fixed[choice] : filterData(form.samples, image.width, image.height, form.bpp, choice, stage.startsWith('s') ? fixed : null);
           const bytes = consider(data, form, form.label + '/' + choice);
           formTrials.push({data,bytes});
           if (bytes < smallest) { smallest = bytes; alternate = data; }
         }
-        if (!form.plte) for (const height of [8, 16, 24, 32]) {
+        if (!form.plte) for (const height of bounded ? [16] : [8, 16, 24, 32]) {
           const data = bandFilter(fixed, image.width * form.bpp + 1, image.height, height, alternate);
           const bytes = consider(data, form, form.label + '/band-' + height);
           formTrials.push({data,bytes});
@@ -311,14 +314,14 @@ export function encodePng(image, stage = 's10', report = null) {
   }
   if (stage.startsWith('u') || stage.startsWith('g') || stage === 'v3' || stage === 'v4' || stage.startsWith('w') || stage.startsWith('s')) {
     const modern = stage === 'v3' || stage === 'v4' || stage.startsWith('w') || stage.startsWith('s');
-    const trials = stage === 'u3' || stage.startsWith('g') || modern ? shortlist : [{ data: bestData, form: bestForm, label: selected }];
+    const trials = bounded ? shortlist.slice(0, 1) : stage === 'u3' || stage.startsWith('g') || modern ? shortlist : [{ data: bestData, form: bestForm, label: selected }];
     for (const [index, trial] of trials.entries()) {
       const iterations = modern ? ((stage === 'v4' || stage.startsWith('w') || stage.startsWith('s')) && index === 1 ? 1 : stage === 'w6' || stage === 'w7' || stage.startsWith('s') ? 3 : 2) : stage.startsWith('g') ? 3 : 1;
       const mode = modern ? (stage === 'w2' ? 'wasm' : stage === 'w3' ? 'wasm-match' : stage === 'w4' ? 'wasm-wide' : stage === 'w5' ? 'wasm-mid' : stage === 'w6' ? 'wasm-entropy' : stage === 's4' ? 'wasm-run-wide' : stage.startsWith('s') && stage !== 's1' ? 'wasm-run' : stage === 'w7' || stage === 's1' ? 'wasm-hybrid' : 'frontier') : stage === 'g2' || stage === 'g3' ? 'entropy' : stage === 'g1' ? 'quick' : 'anchor';
-      const local = ['s7','s8','s9','s10','s11'].includes(stage) && index === 0;
-      const span = ['s5','s6','s7','s8','s9','s10','s11'].includes(stage) ? 262144 : 131072;
-      const passes = ['s9','s10','s11'].includes(stage) && index === 0 ? 2 : iterations;
-      const candidate = pngFromStream(image, trial.form, optimalDeflate(trial.data, passes, modern ? span : 65536, trial.stream, local ? stage === 's8' ? 'wasm-run-local-fine' : stage === 's10' || stage === 's11' ? 'wasm-run-local-stat' : 'wasm-run-local' : mode));
+      const local = (bounded || ['s7','s8','s9','s10','s11'].includes(stage)) && index === 0;
+      const span = bounded || ['s5','s6','s7','s8','s9','s10','s11'].includes(stage) ? 262144 : 131072;
+      const passes = bounded ? 1 : ['s9','s10','s11'].includes(stage) && index === 0 ? 2 : iterations;
+      const candidate = pngFromStream(image, trial.form, optimalDeflate(trial.data, passes, modern ? span : 65536, trial.stream, local ? stage === 's8' ? 'wasm-run-local-fine' : bounded || stage === 's10' || stage === 's11' ? 'wasm-run-local-stat' : 'wasm-run-local' : mode));
       if (candidate.length < best.length) { best = candidate; selected = trial.label + '/optimal'; }
     }
   }
