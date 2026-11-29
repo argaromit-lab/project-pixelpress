@@ -1,4 +1,5 @@
 import { deflateSync } from 'node:zlib';
+import { wasmParse, wasmMatches } from './wasm-parse.ts';
 
 // Original bounded optimal parser and RFC 1951 writer. Tables are generated,
 // and matches always refer to the preceding 32 KiB of this input stream.
@@ -216,10 +217,17 @@ function matches(data, frontier = false) {
 // Read the match decisions of the native screening stream. This is only a
 // parsing hint: our own writer still emits and checks a complete independent
 // stream, and the original PNG remains a candidate throughout.
-function nativeMatches(stream, size) {
+function nativeMatches(stream, size, rowCosts = null, rowSize = 0) {
   let bit = 16, position = 0;
   const boundaries = [];
-  const lengths = new Uint16Array(size), distances = new Uint16Array(size);
+  const lengths = rowCosts ? null : new Uint16Array(size), distances = rowCosts ? null : new Uint16Array(size);
+  function charge(start, length, bits) {
+    if (!rowCosts) return;
+    for (let at = start; at < start + length;) {
+      const row = Math.floor(at / rowSize), end = Math.min(start + length, (row + 1) * rowSize);
+      rowCosts[row] += bits * (end - at) / length; at = end;
+    }
+  }
   function read(count) {
     const at = bit >>> 3, shift = bit & 7;
     const word = stream[at] | (stream[at + 1] << 8) | (stream[at + 2] << 16);
@@ -246,7 +254,8 @@ function nativeMatches(stream, size) {
     last = !!read(1); const type = read(2);
     if (type === 0) {
       bit = (bit + 7) & ~7;
-      const count = read(16); read(16); bit += count * 8; position += count;
+      const count = read(16); read(16); bit += count * 8;
+      charge(position, count, count * 8); position += count;
       boundaries.push(position);
       continue;
     }
@@ -271,18 +280,26 @@ function nativeMatches(stream, size) {
       literal = table(Uint8Array.from(all.slice(0, nl))); distance = table(Uint8Array.from(all.slice(nl)));
     } else throw Error('Invalid native DEFLATE block');
     for (;;) {
+      const before = bit;
       const value = symbol(literal);
-      if (value < 256) { position++; continue; }
+      if (value < 256) { charge(position, 1, bit - before); position++; continue; }
       if (value === 256) break;
       const code = value - 257, len = lengthBase[code] + read(lengthExtra[code]), dc = symbol(distance);
       const dist = distanceBase[dc] + read(distanceExtra[dc]);
-      for (let i = 0; i < len; i++) { lengths[position + i] = len - i; distances[position + i] = dist; }
+      if (!rowCosts) for (let i = 0; i < len; i++) { lengths[position + i] = len - i; distances[position + i] = dist; }
+      charge(position, len, bit - before);
       position += len;
     }
     boundaries.push(position);
   }
   if (position !== size) throw Error('Wrong native DEFLATE size');
   return { lengths, distances, boundaries };
+}
+
+export function deflateRowCosts(stream, rowSize, height) {
+  const costs = new Float64Array(height);
+  nativeMatches(stream, rowSize * height, costs, rowSize);
+  return costs;
 }
 
 function greedy(data, found, begin, end) {
@@ -433,7 +450,11 @@ function splitTokens(tokens) {
 }
 
 export function optimalDeflate(data, iterations = 2, blockSize = 65536, nativeStream = deflateSync(data, { level: 9 }), mode = 'anchor') {
-  const found = matches(data, mode === 'frontier'), writer = new Bits();
+  const frontier = mode === 'frontier' || mode === 'fast-frontier' || mode.startsWith('wasm');
+  const acceleratedMatches = mode.startsWith('wasm-');
+  const shortProbes = mode === 'wasm-wide' ? 256 : mode === 'wasm-mid' ? 128 : 64;
+  const longProbes = mode === 'wasm-wide' ? 512 : mode === 'wasm-mid' ? 256 : 128;
+  const found = acceleratedMatches ? wasmMatches(data, true, shortProbes, longProbes) : matches(data, frontier), writer = new Bits();
   const combined = [];
   if (nativeStream) found.native = nativeMatches(nativeStream, data.length);
   const boundaries = [0];
@@ -460,14 +481,18 @@ export function optimalDeflate(data, iterations = 2, blockSize = 65536, nativeSt
       const trial = new Bits(); writeBlock(trial, tokens, true);
       const size = trial.bytes.length * 8 + trial.used;
       if (size < smallest) { smallest = size; winner = tokens; }
-      if (pass < iterations) tokens = parse(data, found, start, end, mode === 'entropy' || mode === 'native-blocks' ? statisticalModel(tokens) : model(tokens), mode !== 'anchor');
+      if (pass < iterations) {
+        const entropy = mode === 'entropy' || mode === 'native-blocks' || mode === 'wasm-entropy' || mode === 'wasm-hybrid' && pass % 2 === 0;
+        const stats = entropy ? statisticalModel(tokens) : model(tokens);
+        tokens = mode.startsWith('wasm') ? wasmParse(data, found, start, end, stats, true, lengthBase, lengthExtra, distanceExtra, distanceCode, log2) : parse(data, found, start, end, stats, mode !== 'anchor');
+      }
     }
     writeBlock(writer, winner, end === data.length);
-    if (mode === 'split' || mode === 'frontier') for (const value of winner) combined.push(value);
+    if (mode === 'split' || frontier) for (const value of winner) combined.push(value);
     if (!data.length) break;
   }
   let stream = writer.finish();
-  if (mode === 'split' || mode === 'frontier') {
+  if (mode === 'split' || frontier) {
     const alternative = splitTokens(combined);
     if (alternative.length < stream.length) stream = alternative;
   }

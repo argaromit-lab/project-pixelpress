@@ -247,7 +247,7 @@ export function pngFromStream(image, form, compressed) {
   return Buffer.concat(parts);
 }
 
-export function encodePng(image, stage = 'v4', report = null) {
+export function encodePng(image, stage = 'w7', report = null) {
   const anchor = { ct: 6, bpp: 4, samples: image.rgba, plte: null, trns: null, label: 'rgba' };
   const raw = filterData(image.rgba, image.width, image.height, 4, 4);
   const initialStream = deflateSync(raw, { level: 9 });
@@ -267,7 +267,7 @@ export function encodePng(image, stage = 'v4', report = null) {
   }
   if (stage !== 'h0') {
     for (const form of forms(image, stage === 'h2' || stage === 'h3')) {
-      if (stage === 'v3' || stage === 'v4') {
+      if (stage === 'v3' || stage === 'v4' || stage.startsWith('w')) {
         const fixed = [0, 1, 2, 3, 4].map(choice => filterData(form.samples, image.width, image.height, form.bpp, choice));
         let alternate = fixed[0], smallest = Infinity;
         for (const choice of [0, 1, 2, 3, 4, ...(form.plte ? [] : ['sum', 'pairs', 'brute'])]) {
@@ -295,12 +295,12 @@ export function encodePng(image, stage = 'v4', report = null) {
       }
     }
   }
-  if (stage.startsWith('u') || stage.startsWith('g') || stage === 'v3' || stage === 'v4') {
-    const modern = stage === 'v3' || stage === 'v4';
+  if (stage.startsWith('u') || stage.startsWith('g') || stage === 'v3' || stage === 'v4' || stage.startsWith('w')) {
+    const modern = stage === 'v3' || stage === 'v4' || stage.startsWith('w');
     const trials = stage === 'u3' || stage.startsWith('g') || modern ? shortlist : [{ data: bestData, form: bestForm, label: selected }];
     for (const [index, trial] of trials.entries()) {
-      const iterations = modern ? (stage === 'v4' && index === 1 ? 1 : 2) : stage.startsWith('g') ? 3 : 1;
-      const mode = modern ? 'frontier' : stage === 'g2' || stage === 'g3' ? 'entropy' : stage === 'g1' ? 'quick' : 'anchor';
+      const iterations = modern ? ((stage === 'v4' || stage.startsWith('w')) && index === 1 ? 1 : stage === 'w6' || stage === 'w7' ? 3 : 2) : stage.startsWith('g') ? 3 : 1;
+      const mode = modern ? (stage === 'w2' ? 'wasm' : stage === 'w3' ? 'wasm-match' : stage === 'w4' ? 'wasm-wide' : stage === 'w5' ? 'wasm-mid' : stage === 'w6' ? 'wasm-entropy' : stage === 'w7' ? 'wasm-hybrid' : 'frontier') : stage === 'g2' || stage === 'g3' ? 'entropy' : stage === 'g1' ? 'quick' : 'anchor';
       const candidate = pngFromStream(image, trial.form, optimalDeflate(trial.data, iterations, modern ? 131072 : 65536, trial.stream, mode));
       if (candidate.length < best.length) { best = candidate; selected = trial.label + '/optimal'; }
     }
