@@ -48,16 +48,19 @@ function tree(frequencies, limit) {
     push({ weight: left.weight + right.weight, symbol: Math.min(left.symbol, right.symbol), left, right });
   }
   const bins = new Uint16Array(limit + 1);
-  let overflow = 0;
   function visit(node, depth) {
     if (node.left) { visit(node.left, depth + 1); visit(node.right, depth + 1); }
-    else { if (depth > limit) { overflow++; depth = limit; } bins[depth]++; }
+    else { if (depth > limit) depth = limit; bins[depth]++; }
   }
   visit(nodes[0], 0);
-  while (overflow > 0) {
+  // Count occupied leaves at maximum depth. Counting only the number of
+  // clamped symbols misprices deeper overflows and can oversubscribe a tree.
+  let excess = -(1 << limit);
+  for (let bits = 1; bits <= limit; bits++) excess += bins[bits] * (1 << (limit - bits));
+  while (excess > 0) {
     let bits = limit - 1;
     while (!bins[bits]) bits--;
-    bins[bits]--; bins[bits + 1] += 2; bins[limit]--; overflow -= 2;
+    bins[bits]--; bins[bits + 1] += 2; bins[limit]--; excess--;
   }
   leaves.sort((a, b) => a.weight - b.weight || a.symbol - b.symbol);
   let at = 0;
@@ -100,6 +103,22 @@ function model(tokens) {
   return { literal: tree(literal, 15), distance: tree(distance, 15) };
 }
 
+function statisticalModel(tokens) {
+  const literal = new Uint32Array(286), distance = new Uint32Array(30);
+  literal[256] = 1;
+  for (let i = 0; i < tokens.length; i += 2) {
+    const len = tokens[i], dist = tokens[i + 1];
+    if (!dist) literal[len]++;
+    else { literal[257 + lengthCode[len]]++; distance[distanceCode[dist]]++; }
+  }
+  const prices = counts => {
+    let total = 0;
+    for (const count of counts) total += count;
+    return Float64Array.from(counts, count => Math.log2((total + counts.length * 0.05) / (count + 0.05)));
+  };
+  return { literal: prices(literal), distance: prices(distance) };
+}
+
 function header(writer, literal, distance) {
   let nl = 286, nd = 30;
   while (nl > 257 && !literal[nl - 1]) nl--;
@@ -130,13 +149,16 @@ function header(writer, literal, distance) {
   for (const [symbol, extra, bits] of runs) { writer.put(encoded[symbol], lengths[symbol]); writer.put(extra, bits); }
 }
 
-function matches(data) {
+function matches(data, frontier = false) {
   const n = data.length, previous = new Int32Array(n), heads = new Int32Array(65536);
   const previousLong = new Int32Array(n), longHeads = new Int32Array(262144);
   previousLong.fill(-1); longHeads.fill(-1);
   heads.fill(-1); previous.fill(-1);
   const lengths = new Uint16Array(n), distances = new Uint16Array(n);
   const nearLengths = new Uint16Array(n), nearDistances = new Uint16Array(n);
+  const repeats = new Uint16Array(n);
+  const intermediate = frontier ? new Uint32Array(n * 2) : null;
+  for (let i = n - 1; i >= 0; i--) repeats[i] = i + 1 < n && data[i] === data[i + 1] ? Math.min(65535, repeats[i + 1] + 1) : 1;
   const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
   let runEnd = 0;
   for (let i = 0; i + 2 < n; i++) {
@@ -168,7 +190,10 @@ function matches(data) {
       let len = 8;
       while (len + 4 <= maximum && view.getUint32(long + len, true) === view.getUint32(i + len, true)) len += 4;
       while (len < maximum && data[long + len] === data[i + len]) len++;
-      if (len > best) { best = len; dist = i - long; }
+      if (len > best) {
+        if (intermediate && best >= 8) { intermediate[i * 2 + 1] = intermediate[i * 2]; intermediate[i * 2] = (dist << 9) | best; }
+        best = len; dist = i - long;
+      }
     }
     for (let steps = 0; p >= floor && p >= 0 && steps < 64 && (best < maximum || !nearest); steps++, p = previous[p]) {
       if (data[p] !== data[i] || data[p + 1] !== data[i + 1] || data[p + 2] !== data[i + 2]) continue;
@@ -177,12 +202,15 @@ function matches(data) {
       while (len + 4 <= maximum && view.getUint32(p + len, true) === view.getUint32(i + len, true)) len += 4;
       while (len < maximum && data[p + len] === data[i + len]) len++;
       if (!nearest) { nearest = i - p; near = len; }
-      if (len > best) { best = len; dist = i - p; }
+      if (len > best) {
+        if (intermediate && best >= 8) { intermediate[i * 2 + 1] = intermediate[i * 2]; intermediate[i * 2] = (dist << 9) | best; }
+        best = len; dist = i - p;
+      }
     }
     if (best >= 3) { lengths[i] = best; distances[i] = dist; }
     nearLengths[i] = near; nearDistances[i] = nearest;
   }
-  return { lengths, distances, nearLengths, nearDistances };
+  return { lengths, distances, nearLengths, nearDistances, repeats, intermediate };
 }
 
 // Read the match decisions of the native screening stream. This is only a
@@ -190,6 +218,7 @@ function matches(data) {
 // stream, and the original PNG remains a candidate throughout.
 function nativeMatches(stream, size) {
   let bit = 16, position = 0;
+  const boundaries = [];
   const lengths = new Uint16Array(size), distances = new Uint16Array(size);
   function read(count) {
     const at = bit >>> 3, shift = bit & 7;
@@ -218,6 +247,7 @@ function nativeMatches(stream, size) {
     if (type === 0) {
       bit = (bit + 7) & ~7;
       const count = read(16); read(16); bit += count * 8; position += count;
+      boundaries.push(position);
       continue;
     }
     let literal, distance;
@@ -249,9 +279,10 @@ function nativeMatches(stream, size) {
       for (let i = 0; i < len; i++) { lengths[position + i] = len - i; distances[position + i] = dist; }
       position += len;
     }
+    boundaries.push(position);
   }
   if (position !== size) throw Error('Wrong native DEFLATE size');
-  return { lengths, distances };
+  return { lengths, distances, boundaries };
 }
 
 function greedy(data, found, begin, end) {
@@ -264,15 +295,15 @@ function greedy(data, found, begin, end) {
   return tokens;
 }
 
-function parse(data, found, begin, end, stats) {
+function parse(data, found, begin, end, stats, shortcuts = false) {
   const n = end - begin, cost = new Float64Array(n + 1), sizes = new Uint16Array(n), distances = new Uint16Array(n);
   // A length-code interval spans at most 32 positions. Larger sparse-table
   // levels never participate in a query and need not be maintained.
   const sparse = Array.from({ length: 6 }, () => new Uint32Array(512));
   const ll = stats.literal, dd = stats.distance;
-  const literals = Uint8Array.from(ll, n => n || 14);
-  const lengths = Uint8Array.from(lengthBase, (_, c) => (ll[c + 257] || 14) + lengthExtra[c]);
-  const distancePrices = Uint8Array.from(dd, (n, c) => (n || 14) + distanceExtra[c]);
+  const literals = Float64Array.from(ll, n => n || 14);
+  const lengths = Float64Array.from(lengthBase, (_, c) => (ll[c + 257] || 14) + lengthExtra[c]);
+  const distancePrices = Float64Array.from(dd, (n, c) => (n || 14) + distanceExtra[c]);
   for (const row of sparse) row.fill(n);
   function insert(i) {
     sparse[0][i & 511] = i;
@@ -285,14 +316,29 @@ function parse(data, found, begin, end, stats) {
   insert(n);
   for (let i = n - 1; i >= 0; i--) {
     const at = begin + i;
+    if (shortcuts && i >= 258 && i + 516 < n && found.repeats[at] >= 516 && found.repeats[at - 258] >= 774) {
+      const price = lengths[28] + distancePrices[0];
+      const stop = i - 258;
+      for (; i > stop; i--) {
+        cost[i] = cost[i + 258] + price; sizes[i] = 258; distances[i] = 1; insert(i);
+      }
+      i++;
+      continue;
+    }
     let best = cost[i + 1] + literals[data[at]], size = 1, distance = 0;
-    for (let variant = 0; variant < (found.native ? 3 : 2); variant++) {
-      const dist = variant === 2 ? found.native.distances[at] : variant ? found.nearDistances[at] : found.distances[at];
-      const max = Math.min(variant === 2 ? found.native.lengths[at] : variant ? found.nearLengths[at] : found.lengths[at], n - i);
+    for (let variant = 0; variant < (found.intermediate ? 5 : found.native ? 3 : 2); variant++) {
+      const encoded = variant >= 3 ? found.intermediate[at * 2 + variant - 3] : 0;
+      const dist = variant >= 3 ? encoded >>> 9 : variant === 2 ? found.native?.distances[at] || 0 : variant ? found.nearDistances[at] : found.distances[at];
+      const max = Math.min(variant >= 3 ? encoded & 511 : variant === 2 ? found.native?.lengths[at] || 0 : variant ? found.nearLengths[at] : found.lengths[at], n - i);
       if (max < 3 || variant === 1 && dist === found.distances[at]) continue;
       if (variant === 2 && dist === found.distances[at] && max <= found.lengths[at]) continue;
       if (variant === 2 && dist === found.nearDistances[at] && max <= found.nearLengths[at]) continue;
       const price = distancePrices[distanceCode[dist]];
+      // A shorter match with an equal or dearer distance cannot improve any
+      // length choice. Preserve earlier variants on exact-cost ties.
+      if ((variant === 1 || variant === 2) && max <= found.lengths[at] && price >= distancePrices[distanceCode[found.distances[at]]]) continue;
+      if (variant === 2 && max <= found.nearLengths[at] && price >= distancePrices[distanceCode[found.nearDistances[at]]]) continue;
+      if (variant >= 3 && (max <= found.nearLengths[at] && price >= distancePrices[distanceCode[found.nearDistances[at]]] || max <= found.lengths[at] && price >= distancePrices[distanceCode[found.distances[at]]])) continue;
       for (let c = 0; c < 29 && lengthBase[c] <= max; c++) {
         const base = lengthBase[c], top = c === 28 ? 258 : lengthBase[c + 1] - 1, left = i + base;
         let next = left;
@@ -333,11 +379,76 @@ function writeBlock(writer, tokens, last) {
   writer.put(lc[256], literal[256]);
 }
 
-export function optimalDeflate(data, iterations = 2, blockSize = 65536, nativeStream = deflateSync(data, { level: 9 })) {
-  const found = matches(data), writer = new Bits();
+// Split by token statistics, allowing uniform flat regions to share one tree
+// while isolating locally different literal/match distributions. Split search
+// visits a fixed token grid; exact coded bits decide whether to keep a split.
+function splitTokens(tokens) {
+  const count = tokens.length / 2;
+  const ll = new Uint16Array(count), dd = new Int8Array(count);
+  dd.fill(-1);
+  for (let i = 0; i < count; i++) {
+    const size = tokens[i * 2], dist = tokens[i * 2 + 1];
+    ll[i] = dist ? 257 + lengthCode[size] : size;
+    if (dist) dd[i] = distanceCode[dist];
+  }
+  const f = n => n > 0 ? n * Math.log2(n) : 0;
+  const exact = (begin, end) => {
+    const bits = new Bits();
+    writeBlock(bits, tokens.slice(begin * 2, end * 2), true);
+    return bits.bytes.length * 8 + bits.used;
+  };
+  const cuts = [];
+  function divide(begin, end, depth) {
+    if (end - begin < 512 || depth >= 6) { cuts.push(end); return; }
+    const left = new Uint32Array(316), right = new Uint32Array(316);
+    let ln = 0, rn = end - begin, ld = 0, rd = 0;
+    for (let i = begin; i < end; i++) { right[ll[i]]++; if (dd[i] >= 0) { right[286 + dd[i]]++; rd++; } }
+    let ls = 0, rs = 0;
+    for (const value of right) rs += f(value);
+    const whole = f(rn) + f(rd) - rs;
+    let best = whole, at = -1;
+    for (let i = begin; i < end - 128; i++) {
+      const literal = ll[i], distance = dd[i];
+      ls += f(left[literal] + 1) - f(left[literal]); left[literal]++;
+      rs += f(right[literal] - 1) - f(right[literal]); right[literal]--; ln++; rn--;
+      if (distance >= 0) {
+        const d = 286 + distance;
+        ls += f(left[d] + 1) - f(left[d]); left[d]++;
+        rs += f(right[d] - 1) - f(right[d]); right[d]--; ld++; rd--;
+      }
+      if (ln >= 128 && (ln & 127) === 0) {
+        const price = f(ln) + f(ld) - ls + f(rn) + f(rd) - rs + 450;
+        if (price < best) { best = price; at = i + 1; }
+      }
+    }
+    if (at > begin && exact(begin, at) + exact(at, end) < exact(begin, end)) {
+      divide(begin, at, depth + 1); divide(at, end, depth + 1);
+    } else cuts.push(end);
+  }
+  divide(0, count, 0);
+  const writer = new Bits();
+  let begin = 0;
+  for (const end of cuts) { writeBlock(writer, tokens.slice(begin * 2, end * 2), end === count); begin = end; }
+  return writer.finish();
+}
+
+export function optimalDeflate(data, iterations = 2, blockSize = 65536, nativeStream = deflateSync(data, { level: 9 }), mode = 'anchor') {
+  const found = matches(data, mode === 'frontier'), writer = new Bits();
+  const combined = [];
   if (nativeStream) found.native = nativeMatches(nativeStream, data.length);
-  for (let start = 0; start < data.length || start === 0; start += blockSize) {
-    const end = Math.min(data.length, start + blockSize);
+  const boundaries = [0];
+  if (mode === 'native-blocks' && found.native) {
+    let previous = 0;
+    for (const boundary of found.native.boundaries) {
+      if (boundary - previous >= 32768 || boundary === data.length) { boundaries.push(boundary); previous = boundary; }
+    }
+  } else {
+    for (let end = blockSize; end < data.length; end += blockSize) boundaries.push(end);
+    boundaries.push(data.length);
+  }
+  if (boundaries.length === 1) boundaries.push(data.length);
+  for (let block = 0; block + 1 < boundaries.length; block++) {
+    const start = boundaries[block], end = boundaries[block + 1];
     let tokens = greedy(data, found, start, end);
     if (found.native) {
       const hinted = greedy(data, found.native, start, end), original = new Bits(), alternate = new Bits();
@@ -349,12 +460,17 @@ export function optimalDeflate(data, iterations = 2, blockSize = 65536, nativeSt
       const trial = new Bits(); writeBlock(trial, tokens, true);
       const size = trial.bytes.length * 8 + trial.used;
       if (size < smallest) { smallest = size; winner = tokens; }
-      if (pass < iterations) tokens = parse(data, found, start, end, model(tokens));
+      if (pass < iterations) tokens = parse(data, found, start, end, mode === 'entropy' || mode === 'native-blocks' ? statisticalModel(tokens) : model(tokens), mode !== 'anchor');
     }
     writeBlock(writer, winner, end === data.length);
+    if (mode === 'split' || mode === 'frontier') for (const value of winner) combined.push(value);
     if (!data.length) break;
   }
-  const stream = writer.finish();
+  let stream = writer.finish();
+  if (mode === 'split' || mode === 'frontier') {
+    const alternative = splitTokens(combined);
+    if (alternative.length < stream.length) stream = alternative;
+  }
   let a = 1, b = 0;
   for (let i = 0; i < data.length;) {
     const end = Math.min(data.length, i + 5552);

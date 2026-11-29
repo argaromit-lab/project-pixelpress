@@ -3,6 +3,7 @@ import { resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { inflateSync, deflateSync, deflateRawSync } from 'node:zlib';
 import { optimalDeflate } from './deflate.ts';
+import { bandFilter } from './band-filter.ts';
 
 // All tables are derived at startup. No image-dependent answers are stored.
 const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -246,7 +247,7 @@ export function pngFromStream(image, form, compressed) {
   return Buffer.concat(parts);
 }
 
-export function encodePng(image, stage = 'u3', report = null) {
+export function encodePng(image, stage = 'v4', report = null) {
   const anchor = { ct: 6, bpp: 4, samples: image.rgba, plte: null, trns: null, label: 'rgba' };
   const raw = filterData(image.rgba, image.width, image.height, 4, 4);
   const initialStream = deflateSync(raw, { level: 9 });
@@ -254,15 +255,39 @@ export function encodePng(image, stage = 'u3', report = null) {
   let selected = 'rgba/4';
   let bestData = raw, bestForm = anchor;
   const shortlist = [{ data: raw, form: anchor, bytes: best.length, label: selected, stream: initialStream }];
+  function consider(data, form, label, stream = deflateSync(data, { level: 9 })) {
+    const candidate = pngFromStream(image, form, stream);
+    if (candidate.length < best.length) { best = candidate; selected = label; bestData = data; bestForm = form; }
+    if (!shortlist.some(trial => trial.form.ct === form.ct && trial.stream.equals(stream))) {
+      shortlist.push({ data, form, bytes: candidate.length, label, stream });
+      shortlist.sort((a, b) => a.bytes - b.bytes);
+      if (shortlist.length > 2) shortlist.pop();
+    }
+    return candidate.length;
+  }
   if (stage !== 'h0') {
     for (const form of forms(image, stage === 'h2' || stage === 'h3')) {
-      const choices = stage === 'u3' ? [0, 1, 2, 3, 4, 'sum', 'pairs', 'brute'] : stage === 'h3' || stage.startsWith('u') ? [0, 1, 2, 4, 'sum', 'pairs', 'brute'] : [0, 1, 2, 4, 'sum', 'pairs'];
+      if (stage === 'v3' || stage === 'v4') {
+        const fixed = [0, 1, 2, 3, 4].map(choice => filterData(form.samples, image.width, image.height, form.bpp, choice));
+        let alternate = fixed[0], smallest = Infinity;
+        for (const choice of [0, 1, 2, 3, 4, ...(form.plte ? [] : ['sum', 'pairs', 'brute'])]) {
+          const data = typeof choice === 'number' ? fixed[choice] : filterData(form.samples, image.width, image.height, form.bpp, choice);
+          const bytes = consider(data, form, form.label + '/' + choice);
+          if (bytes < smallest) { smallest = bytes; alternate = data; }
+        }
+        if (!form.plte) for (const height of [8, 16, 24, 32]) {
+          const data = bandFilter(fixed, image.width * form.bpp + 1, image.height, height, alternate);
+          consider(data, form, form.label + '/band-' + height);
+        }
+        continue;
+      }
+      const choices = stage === 'u3' || stage.startsWith('g') ? [0, 1, 2, 3, 4, 'sum', 'pairs', 'brute'] : stage === 'h3' || stage.startsWith('u') ? [0, 1, 2, 4, 'sum', 'pairs', 'brute'] : [0, 1, 2, 4, 'sum', 'pairs'];
       for (const choice of choices) {
         const data = filterData(form.samples, image.width, image.height, form.bpp, choice);
         const stream = deflateSync(data, { level: 9 });
         const candidate = pngFromStream(image, form, stream);
         if (candidate.length < best.length) { best = candidate; selected = form.label + '/' + choice; bestData = data; bestForm = form; }
-        if (stage === 'u3') {
+        if (stage === 'u3' || stage.startsWith('g')) {
           shortlist.push({ data, form, bytes: candidate.length, label: form.label + '/' + choice, stream });
           shortlist.sort((a, b) => a.bytes - b.bytes);
           if (shortlist.length > 2) shortlist.pop();
@@ -270,9 +295,13 @@ export function encodePng(image, stage = 'u3', report = null) {
       }
     }
   }
-  if (stage.startsWith('u')) {
-    for (const trial of stage === 'u3' ? shortlist : [{ data: bestData, form: bestForm, label: selected }]) {
-      const candidate = pngFromStream(image, trial.form, optimalDeflate(trial.data, 1, 65536, trial.stream));
+  if (stage.startsWith('u') || stage.startsWith('g') || stage === 'v3' || stage === 'v4') {
+    const modern = stage === 'v3' || stage === 'v4';
+    const trials = stage === 'u3' || stage.startsWith('g') || modern ? shortlist : [{ data: bestData, form: bestForm, label: selected }];
+    for (const [index, trial] of trials.entries()) {
+      const iterations = modern ? (stage === 'v4' && index === 1 ? 1 : 2) : stage.startsWith('g') ? 3 : 1;
+      const mode = modern ? 'frontier' : stage === 'g2' || stage === 'g3' ? 'entropy' : stage === 'g1' ? 'quick' : 'anchor';
+      const candidate = pngFromStream(image, trial.form, optimalDeflate(trial.data, iterations, modern ? 131072 : 65536, trial.stream, mode));
       if (candidate.length < best.length) { best = candidate; selected = trial.label + '/optimal'; }
     }
   }
