@@ -396,10 +396,34 @@ function writeBlock(writer, tokens, last) {
   writer.put(lc[256], literal[256]);
 }
 
+// Exact size of the block above, including its encoded Huffman header. Search
+// can price counts instead of materializing and discarding every payload byte.
+function blockBitCost(tokens, begin = 0, end = tokens.length / 2) {
+  const literal = new Uint32Array(286), distance = new Uint32Array(30);
+  literal[256] = 1;
+  let extra = 0, hasDistance = false;
+  for (let i = begin * 2; i < end * 2; i += 2) {
+    const len = tokens[i], dist = tokens[i + 1];
+    if (!dist) literal[len]++;
+    else {
+      const l = lengthCode[len], d = distanceCode[dist];
+      literal[257 + l]++; distance[d]++; hasDistance = true;
+      extra += lengthExtra[l] + distanceExtra[d];
+    }
+  }
+  if (!hasDistance) distance[0] = 1;
+  const ll = tree(literal, 15), dd = tree(distance, 15), writer = new Bits();
+  writer.put(1, 1); writer.put(2, 2); header(writer, ll, dd);
+  let bits = writer.bytes.length * 8 + writer.used + extra;
+  for (let i = 0; i < literal.length; i++) bits += literal[i] * ll[i];
+  if (hasDistance) for (let i = 0; i < distance.length; i++) bits += distance[i] * dd[i];
+  return bits;
+}
+
 // Split by token statistics, allowing uniform flat regions to share one tree
 // while isolating locally different literal/match distributions. Split search
 // visits a fixed token grid; exact coded bits decide whether to keep a split.
-function splitTokens(tokens) {
+function splitTokens(tokens, resultCuts = null, grid = 128) {
   const count = tokens.length / 2;
   const ll = new Uint16Array(count), dd = new Int8Array(count);
   dd.fill(-1);
@@ -409,14 +433,10 @@ function splitTokens(tokens) {
     if (dist) dd[i] = distanceCode[dist];
   }
   const f = n => n > 0 ? n * Math.log2(n) : 0;
-  const exact = (begin, end) => {
-    const bits = new Bits();
-    writeBlock(bits, tokens.slice(begin * 2, end * 2), true);
-    return bits.bytes.length * 8 + bits.used;
-  };
+  const exact = (begin, end) => blockBitCost(tokens, begin, end);
   const cuts = [];
   function divide(begin, end, depth) {
-    if (end - begin < 512 || depth >= 6) { cuts.push(end); return; }
+    if (end - begin < grid * 4 || depth >= 6) { cuts.push(end); return; }
     const left = new Uint32Array(316), right = new Uint32Array(316);
     let ln = 0, rn = end - begin, ld = 0, rd = 0;
     for (let i = begin; i < end; i++) { right[ll[i]]++; if (dd[i] >= 0) { right[286 + dd[i]]++; rd++; } }
@@ -424,7 +444,7 @@ function splitTokens(tokens) {
     for (const value of right) rs += f(value);
     const whole = f(rn) + f(rd) - rs;
     let best = whole, at = -1;
-    for (let i = begin; i < end - 128; i++) {
+    for (let i = begin; i < end - grid; i++) {
       const literal = ll[i], distance = dd[i];
       ls += f(left[literal] + 1) - f(left[literal]); left[literal]++;
       rs += f(right[literal] - 1) - f(right[literal]); right[literal]--; ln++; rn--;
@@ -433,7 +453,7 @@ function splitTokens(tokens) {
         ls += f(left[d] + 1) - f(left[d]); left[d]++;
         rs += f(right[d] - 1) - f(right[d]); right[d]--; ld++; rd--;
       }
-      if (ln >= 128 && (ln & 127) === 0) {
+      if (ln >= grid && (ln % grid) === 0) {
         const price = f(ln) + f(ld) - ls + f(rn) + f(rd) - rs + 450;
         if (price < best) { best = price; at = i + 1; }
       }
@@ -443,17 +463,39 @@ function splitTokens(tokens) {
     } else cuts.push(end);
   }
   divide(0, count, 0);
+  if (resultCuts) resultCuts.push(...cuts);
   const writer = new Bits();
   let begin = 0;
   for (const end of cuts) { writeBlock(writer, tokens.slice(begin * 2, end * 2), end === count); begin = end; }
   return writer.finish();
 }
 
+// Reprice matches after the block splitter has discovered local distributions.
+// The same exact found matches are reused. Token-aligned 256 KiB spans bound
+// parser memory, and each span retains its prior tokens if reparsing costs more.
+function refineTokens(data, found, tokens, cuts, statistical = false) {
+  const refined = [];
+  let tokenBegin = 0, byteBegin = 0, byteEnd = 0, cutIndex = 0;
+  for (let tokenEnd = 1; tokenEnd <= tokens.length / 2; tokenEnd++) {
+    const index = (tokenEnd - 1) * 2;
+    byteEnd += tokens[index + 1] ? tokens[index] : 1;
+    if (tokenEnd !== cuts[cutIndex] && byteEnd - byteBegin < 262144) continue;
+    const original = tokens.slice(tokenBegin * 2, tokenEnd * 2);
+    const stats = statistical ? statisticalModel(original) : model(original);
+    const candidate = wasmParse(data, found, byteBegin, byteEnd, stats, true, lengthBase, lengthExtra, distanceExtra, distanceCode, log2);
+    const winner = blockBitCost(candidate) < blockBitCost(original) ? candidate : original;
+    for (const value of winner) refined.push(value);
+    tokenBegin = tokenEnd; byteBegin = byteEnd;
+    if (tokenEnd === cuts[cutIndex]) cutIndex++;
+  }
+  return refined;
+}
+
 export function optimalDeflate(data, iterations = 2, blockSize = 65536, nativeStream = deflateSync(data, { level: 9 }), mode = 'anchor') {
   const frontier = mode === 'frontier' || mode === 'fast-frontier' || mode.startsWith('wasm');
   const acceleratedMatches = mode.startsWith('wasm-');
   const shortProbes = mode === 'wasm-wide' ? 256 : mode === 'wasm-mid' ? 128 : 64;
-  const longProbes = mode === 'wasm-wide' || mode === 'wasm-run-wide' ? 512 : mode === 'wasm-mid' || mode === 'wasm-run' ? 256 : 128;
+  const longProbes = mode === 'wasm-wide' || mode === 'wasm-run-wide' ? 512 : mode === 'wasm-mid' || mode.startsWith('wasm-run') ? 256 : 128;
   const found = acceleratedMatches ? wasmMatches(data, true, shortProbes, longProbes, mode.startsWith('wasm-run')) : matches(data, frontier), writer = new Bits();
   const combined = [];
   if (nativeStream) found.native = nativeMatches(nativeStream, data.length);
@@ -472,14 +514,12 @@ export function optimalDeflate(data, iterations = 2, blockSize = 65536, nativeSt
     const start = boundaries[block], end = boundaries[block + 1];
     let tokens = greedy(data, found, start, end);
     if (found.native) {
-      const hinted = greedy(data, found.native, start, end), original = new Bits(), alternate = new Bits();
-      writeBlock(original, tokens, true); writeBlock(alternate, hinted, true);
-      if (alternate.bytes.length * 8 + alternate.used < original.bytes.length * 8 + original.used) tokens = hinted;
+      const hinted = greedy(data, found.native, start, end);
+      if (blockBitCost(hinted) < blockBitCost(tokens)) tokens = hinted;
     }
     let winner = tokens, smallest = Infinity;
     for (let pass = 0; pass <= iterations; pass++) {
-      const trial = new Bits(); writeBlock(trial, tokens, true);
-      const size = trial.bytes.length * 8 + trial.used;
+      const size = blockBitCost(tokens);
       if (size < smallest) { smallest = size; winner = tokens; }
       if (pass < iterations) {
         const entropy = mode === 'entropy' || mode === 'native-blocks' || mode === 'wasm-entropy' || (mode === 'wasm-hybrid' || mode.startsWith('wasm-run')) && pass % 2 === 0;
@@ -493,8 +533,20 @@ export function optimalDeflate(data, iterations = 2, blockSize = 65536, nativeSt
   }
   let stream = writer.finish();
   if (mode === 'split' || frontier) {
-    const alternative = splitTokens(combined);
+    const cuts = [];
+    const alternative = splitTokens(combined, cuts);
     if (alternative.length < stream.length) stream = alternative;
+    if (mode.startsWith('wasm-run-local') && data.length) {
+      const refinedTokens = refineTokens(data, found, combined, cuts, mode === 'wasm-run-local-stat');
+      const refined = splitTokens(refinedTokens);
+      if (refined.length < stream.length) stream = refined;
+      if (mode === 'wasm-run-local-fine') {
+        for (const tokens of [combined, refinedTokens]) {
+          const fine = splitTokens(tokens, null, 64);
+          if (fine.length < stream.length) stream = fine;
+        }
+      }
+    }
   }
   let a = 1, b = 0;
   for (let i = 0; i < data.length;) {
