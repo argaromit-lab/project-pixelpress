@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { inflateSync, deflateSync, deflateRawSync } from 'node:zlib';
 import { optimalDeflate } from './deflate.ts';
 import { bandFilter } from './band-filter.ts';
+import { contextFilter } from './context-filter.ts';
 
 // All tables are derived at startup. No image-dependent answers are stored.
 const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
@@ -100,7 +101,7 @@ export function decodePng(input) {
   return { width, height, rgba };
 }
 
-export function filterData(samples, width, height, bpp, choice) {
+export function filterData(samples, width, height, bpp, choice, fixed = null) {
   const stride = width * bpp, rowSize = stride + 1;
   const out = Buffer.alloc(height * rowSize);
   const adaptive = typeof choice !== 'number';
@@ -112,16 +113,20 @@ export function filterData(samples, width, height, bpp, choice) {
     const base = y * stride;
     let winner = adaptive ? 0 : choice, cost = Infinity;
     for (let t = adaptive ? 0 : choice; t <= (adaptive ? 4 : choice); t++) {
-      const row = rows[t];
+      const row = fixed ? fixed[t].subarray(y * rowSize + 1, (y + 1) * rowSize) : rows[t];
       let sum = 0;
       const mark = ++stamp;
       for (let x = 0; x < stride; x++) {
-        const a = x >= bpp ? samples[base + x - bpp] : 0;
-        const b = y ? samples[base + x - stride] : 0;
-        const c = y && x >= bpp ? samples[base + x - stride - bpp] : 0;
-        const predict = t === 0 ? 0 : t === 1 ? a : t === 2 ? b : t === 3 ? (a + b) >>> 1 : paeth(a, b, c);
-        const v = (samples[base + x] - predict) & 255;
-        row[x] = v;
+        let v;
+        if (fixed) v = row[x];
+        else {
+          const a = x >= bpp ? samples[base + x - bpp] : 0;
+          const b = y ? samples[base + x - stride] : 0;
+          const c = y && x >= bpp ? samples[base + x - stride - bpp] : 0;
+          const predict = t === 0 ? 0 : t === 1 ? a : t === 2 ? b : t === 3 ? (a + b) >>> 1 : paeth(a, b, c);
+          v = (samples[base + x] - predict) & 255;
+          row[x] = v;
+        }
         if (choice === 'sum') sum += v < 128 ? v : 256 - v;
         else if ((choice === 'pairs' || choice === 'brute' || choice === 'full') && x) {
           const pair = (row[x - 1] << 8) | v;
@@ -141,13 +146,13 @@ export function filterData(samples, width, height, bpp, choice) {
       }
       const at = y * rowSize;
       for (const t of choice === 'full' ? [0, 1, 2, 3, 4] : [first, second]) {
-        const tagged = Buffer.allocUnsafe(rowSize); tagged[0] = t; tagged.set(rows[t], 1);
+        const tagged = Buffer.allocUnsafe(rowSize); tagged[0] = t; tagged.set(fixed ? fixed[t].subarray(at + 1, at + rowSize) : rows[t], 1);
         const size = deflateRawSync(tagged, { level: 4, memLevel: 9, dictionary: out.subarray(Math.max(0, at - 32768), at) }).length;
         if (size < cost) { cost = size; winner = t; }
       }
     }
     out[y * rowSize] = winner;
-    out.set(rows[winner], y * rowSize + 1);
+    out.set(fixed ? fixed[winner].subarray(y * rowSize + 1, (y + 1) * rowSize) : rows[winner], y * rowSize + 1);
   }
   return out;
 }
@@ -247,7 +252,7 @@ export function pngFromStream(image, form, compressed) {
   return Buffer.concat(parts);
 }
 
-export function encodePng(image, stage = 'w7', report = null) {
+export function encodePng(image, stage = 's6', report = null) {
   const anchor = { ct: 6, bpp: 4, samples: image.rgba, plte: null, trns: null, label: 'rgba' };
   const raw = filterData(image.rgba, image.width, image.height, 4, 4);
   const initialStream = deflateSync(raw, { level: 9 });
@@ -267,17 +272,26 @@ export function encodePng(image, stage = 'w7', report = null) {
   }
   if (stage !== 'h0') {
     for (const form of forms(image, stage === 'h2' || stage === 'h3')) {
-      if (stage === 'v3' || stage === 'v4' || stage.startsWith('w')) {
+      if (stage === 'v3' || stage === 'v4' || stage.startsWith('w') || stage.startsWith('s')) {
         const fixed = [0, 1, 2, 3, 4].map(choice => filterData(form.samples, image.width, image.height, form.bpp, choice));
+        const formTrials = [];
         let alternate = fixed[0], smallest = Infinity;
         for (const choice of [0, 1, 2, 3, 4, ...(form.plte ? [] : ['sum', 'pairs', 'brute'])]) {
-          const data = typeof choice === 'number' ? fixed[choice] : filterData(form.samples, image.width, image.height, form.bpp, choice);
+          const data = typeof choice === 'number' ? fixed[choice] : filterData(form.samples, image.width, image.height, form.bpp, choice, stage.startsWith('s') ? fixed : null);
           const bytes = consider(data, form, form.label + '/' + choice);
+          formTrials.push({data,bytes});
           if (bytes < smallest) { smallest = bytes; alternate = data; }
         }
         if (!form.plte) for (const height of [8, 16, 24, 32]) {
           const data = bandFilter(fixed, image.width * form.bpp + 1, image.height, height, alternate);
-          consider(data, form, form.label + '/band-' + height);
+          const bytes = consider(data, form, form.label + '/band-' + height);
+          formTrials.push({data,bytes});
+        }
+        if (stage === 's3' || stage === 's4' || stage === 's5' || stage === 's6' && form.bpp >= 3) {
+          formTrials.sort((a,b)=>a.bytes-b.bytes);
+          const stripe=stage==='s6'?4:2,following=stage==='s6'?8:12;
+          const data=contextFilter(fixed,formTrials[0].data,image.width*form.bpp+1,image.height,stripe,following);
+          consider(data,form,form.label+'/context-'+stripe+'-'+following);
         }
         continue;
       }
@@ -295,13 +309,13 @@ export function encodePng(image, stage = 'w7', report = null) {
       }
     }
   }
-  if (stage.startsWith('u') || stage.startsWith('g') || stage === 'v3' || stage === 'v4' || stage.startsWith('w')) {
-    const modern = stage === 'v3' || stage === 'v4' || stage.startsWith('w');
+  if (stage.startsWith('u') || stage.startsWith('g') || stage === 'v3' || stage === 'v4' || stage.startsWith('w') || stage.startsWith('s')) {
+    const modern = stage === 'v3' || stage === 'v4' || stage.startsWith('w') || stage.startsWith('s');
     const trials = stage === 'u3' || stage.startsWith('g') || modern ? shortlist : [{ data: bestData, form: bestForm, label: selected }];
     for (const [index, trial] of trials.entries()) {
-      const iterations = modern ? ((stage === 'v4' || stage.startsWith('w')) && index === 1 ? 1 : stage === 'w6' || stage === 'w7' ? 3 : 2) : stage.startsWith('g') ? 3 : 1;
-      const mode = modern ? (stage === 'w2' ? 'wasm' : stage === 'w3' ? 'wasm-match' : stage === 'w4' ? 'wasm-wide' : stage === 'w5' ? 'wasm-mid' : stage === 'w6' ? 'wasm-entropy' : stage === 'w7' ? 'wasm-hybrid' : 'frontier') : stage === 'g2' || stage === 'g3' ? 'entropy' : stage === 'g1' ? 'quick' : 'anchor';
-      const candidate = pngFromStream(image, trial.form, optimalDeflate(trial.data, iterations, modern ? 131072 : 65536, trial.stream, mode));
+      const iterations = modern ? ((stage === 'v4' || stage.startsWith('w') || stage.startsWith('s')) && index === 1 ? 1 : stage === 'w6' || stage === 'w7' || stage.startsWith('s') ? 3 : 2) : stage.startsWith('g') ? 3 : 1;
+      const mode = modern ? (stage === 'w2' ? 'wasm' : stage === 'w3' ? 'wasm-match' : stage === 'w4' ? 'wasm-wide' : stage === 'w5' ? 'wasm-mid' : stage === 'w6' ? 'wasm-entropy' : stage === 's4' ? 'wasm-run-wide' : stage.startsWith('s') && stage !== 's1' ? 'wasm-run' : stage === 'w7' || stage === 's1' ? 'wasm-hybrid' : 'frontier') : stage === 'g2' || stage === 'g3' ? 'entropy' : stage === 'g1' ? 'quick' : 'anchor';
+      const candidate = pngFromStream(image, trial.form, optimalDeflate(trial.data, iterations, modern ? stage === 's5' || stage === 's6' ? 262144 : 131072 : 65536, trial.stream, mode));
       if (candidate.length < best.length) { best = candidate; selected = trial.label + '/optimal'; }
     }
   }

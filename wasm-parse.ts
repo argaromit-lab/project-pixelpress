@@ -128,9 +128,9 @@ const parameters=['n','data','cost','sizes','output','longLen','longDist','nearL
     ]),0x0b,
   ]);
 }
-const matchParameters=['n','data','previous','heads','previousLong','longHeads','lengths','distances','nearLengths','nearDistances','repeats','intermediate','shortLimit','longLimit'];
+const matchParameters=['n','data','previous','heads','previousLong','longHeads','lengths','distances','nearLengths','nearDistances','repeats','intermediate','shortLimit','longLimit','runHash'];
 {
-  const {g,set,declarations}=locals(matchParameters,['i','hash','hashLong','p','long','maximum','floor','best','dist','nearest','near','runEnd','steps','len','d','q']);
+  const {g,set,declarations}=locals(matchParameters,['i','hash','hashLong','p','long','maximum','floor','best','dist','nearest','near','runEnd','steps','len','d','q','repeat']);
   const word=offset=>[...add(g('data'),offset),0x28,0,0];
   const byte=offset=>u8(g('data'),offset);
   const ends=position=>and(eq(byte(add(position,g('best'))),byte(add(g('i'),g('best')))),eq(byte(sub(add(position,g('best')),i32(1))),byte(sub(add(g('i'),g('best')),i32(1)))));
@@ -155,6 +155,10 @@ const matchParameters=['n','data','previous','heads','previousLong','longHeads',
       set('long',i32(-1)),
       when(lt(add(g('i'),i32(7)),g('n')),[
         set('hashLong',shr(op(0x73,mul(op(0x73,word(g('i')),i32(0x9e3779b9)),i32(0x85ebca6b)),mul(word(add(g('i'),i32(4))),i32(0xc2b2ae35))),i32(14))),
+        set('repeat',u16(g('repeats'),g('i'))),
+        when(and(g('runHash'),and(ge(g('repeat'),i32(8)),and(lt(g('repeat'),i32(258)),lt(add(add(g('i'),g('repeat')),i32(3)),g('n'))))),[
+          set('hashLong',shr(op(0x73,mul(op(0x73,word(add(g('i'),g('repeat'))),mul(g('repeat'),i32(0x9e3779b9))),i32(0x85ebca6b)),mul(byte(g('i')),i32(0xc2b2ae35))),i32(14))),
+        ]),
         set('long',u32(g('longHeads'),g('hashLong'))),s32(g('previousLong'),g('i'),g('long')),s32(g('longHeads'),g('hashLong'),g('i')),
       ]),
       set('maximum',minimum(i32(258),sub(g('n'),g('i')))),set('floor',choose(sub(g('i'),i32(32768)),i32(0),ge(g('i'),i32(32768)))),
@@ -204,7 +208,7 @@ const compiled=new WebAssembly.Module(bytes);
 const engine=new WebAssembly.Instance(compiled).exports;
 const matcher=new WebAssembly.Instance(compiled).exports;
 
-export function wasmMatches(data, frontier=true, shortLimit=64, longLimit=128) {
+export function wasmMatches(data, frontier=true, shortLimit=64, longLimit=128, runHash=false) {
   const n=data.length;let used=1024;
   const reserve=(length,unit)=>{used=Math.ceil(used/8)*8;const p=used;used+=length*unit;return p;};
   const pointers={data:reserve(n+8,1),previous:reserve(n,4),heads:reserve(65536,4),previousLong:reserve(n,4),longHeads:reserve(262144,4),lengths:reserve(n+1,2),distances:reserve(n,2),nearLengths:reserve(n,2),nearDistances:reserve(n,2),repeats:reserve(n+1,2),intermediate:frontier?reserve(n*2,4):0};
@@ -216,7 +220,7 @@ export function wasmMatches(data, frontier=true, shortLimit=64, longLimit=128) {
   for(const name of ['lengths','distances','nearLengths','nearDistances','repeats']) {const view=new Uint16Array(memory,pointers[name],n+(name==='lengths'||name==='repeats'?1:0));view.fill(0);result[name]=view.subarray(0,n);}
   result.intermediate=frontier?new Uint32Array(memory,pointers.intermediate,n*2):null;
   if(result.intermediate)result.intermediate.fill(0);
-  matcher.matches(...matchParameters.map(name=>name==='n'?n:name==='shortLimit'?shortLimit:name==='longLimit'?longLimit:pointers[name]));
+  matcher.matches(...matchParameters.map(name=>name==='n'?n:name==='shortLimit'?shortLimit:name==='longLimit'?longLimit:name==='runHash'?+runHash:pointers[name]));
   return result;
 }
 

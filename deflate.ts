@@ -453,8 +453,8 @@ export function optimalDeflate(data, iterations = 2, blockSize = 65536, nativeSt
   const frontier = mode === 'frontier' || mode === 'fast-frontier' || mode.startsWith('wasm');
   const acceleratedMatches = mode.startsWith('wasm-');
   const shortProbes = mode === 'wasm-wide' ? 256 : mode === 'wasm-mid' ? 128 : 64;
-  const longProbes = mode === 'wasm-wide' ? 512 : mode === 'wasm-mid' ? 256 : 128;
-  const found = acceleratedMatches ? wasmMatches(data, true, shortProbes, longProbes) : matches(data, frontier), writer = new Bits();
+  const longProbes = mode === 'wasm-wide' || mode === 'wasm-run-wide' ? 512 : mode === 'wasm-mid' || mode === 'wasm-run' ? 256 : 128;
+  const found = acceleratedMatches ? wasmMatches(data, true, shortProbes, longProbes, mode.startsWith('wasm-run')) : matches(data, frontier), writer = new Bits();
   const combined = [];
   if (nativeStream) found.native = nativeMatches(nativeStream, data.length);
   const boundaries = [0];
@@ -482,7 +482,7 @@ export function optimalDeflate(data, iterations = 2, blockSize = 65536, nativeSt
       const size = trial.bytes.length * 8 + trial.used;
       if (size < smallest) { smallest = size; winner = tokens; }
       if (pass < iterations) {
-        const entropy = mode === 'entropy' || mode === 'native-blocks' || mode === 'wasm-entropy' || mode === 'wasm-hybrid' && pass % 2 === 0;
+        const entropy = mode === 'entropy' || mode === 'native-blocks' || mode === 'wasm-entropy' || (mode === 'wasm-hybrid' || mode.startsWith('wasm-run')) && pass % 2 === 0;
         const stats = entropy ? statisticalModel(tokens) : model(tokens);
         tokens = mode.startsWith('wasm') ? wasmParse(data, found, start, end, stats, true, lengthBase, lengthExtra, distanceExtra, distanceCode, log2) : parse(data, found, start, end, stats, mode !== 'anchor');
       }
